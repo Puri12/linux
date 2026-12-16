@@ -215,7 +215,10 @@
 
 	ave1_dart0: iommu@507040000 {
 		compatible = "apple,t6000-dart", "apple,t8110-dart";
-		reg = <0x5 0x07040000 0x0 0x4000>;
+		/* Address filter of the coprocessor's CPU DART, programmed by the bootloader. */
+		reg = <0x5 0x07040000 0x0 0x4000>,
+		      <0x5 0x07044000 0x0 0x4000>;
+		reg-names = "dart", "dapf";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1038 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc1_sys>;
