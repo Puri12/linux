@@ -432,6 +432,12 @@ const struct ave_fw_layout ave_layout_26b123 = {
 	.bytes = { { 0x3b40, 0x6e08 }, { 0x13ee0, 0x78c8 } },
 	AVE_LAYOUT_26A428_FIELDS(0, 0, 1)
 	.any_gop = true,
+	/*
+	 * On the M1 Max (T6001) a second Start while one session streams gets
+	 * no answer (-110) and the firmware has to be power cycled, killing the
+	 * first stream too. Refuse the second open with -EBUSY instead.
+	 */
+	.max_sessions = 1,
 };
 
 /*
