@@ -1389,6 +1389,21 @@ static int ave_encode_one(struct ave_ctx *ctx)
 			ret = ave_ipc_settle(ave, AVE_FRAME_WAIT_MS);
 		if (ret)
 			return ret;
+	} else if (sess->p.reorder_off && !last && !v4l2_m2m_num_src_bufs_ready(m2m)) {
+		/*
+		 * Without B-frames the firmware still keeps the frame until the
+		 * next one arrives. With nothing else queued, ask for it now
+		 * instead of after AVE_STARVE_MS: a client that sends a frame
+		 * at a time (remote desktop, WebRTC) would otherwise wait 50 ms
+		 * per frame, or one frame interval when it pipelines.
+		 */
+		ret = ave_cmd_complete(ctx, 1);
+		if (!ret) {
+			sess->nudged = true;
+			ret = ave_ipc_pump(ave, 0, NULL, NULL);
+		}
+		if (ret)
+			return ret;
 	} else {
 		ret = ave_ipc_pump(ave, 0, NULL, NULL);
 		if (ret)
