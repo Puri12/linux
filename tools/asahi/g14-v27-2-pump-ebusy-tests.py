@@ -107,6 +107,7 @@ def build_harness(mutation=None):
         'pump': extract_item(rt_impl, '    fn pump(&self, state: &mut State) {'),
         'publish_compute': extract_item(rt_impl, '    fn publish_compute('),
         'publish_render': extract_item(rt_impl, '    fn publish_render('),
+        'charge': extract_item(rt_impl, '    fn charge('),
         'retire_slot': extract_item(rt_impl, '    fn retire_slot(&self, state: &mut State, slot: usize) {'),
         'retire_render': extract_item(rt_impl, '    fn retire_render(&self, state: &mut State) -> Result {'),
         'retire_render_head': extract_item(rt_impl, '    fn retire_render_head('),
@@ -134,10 +135,7 @@ def build_harness(mutation=None):
     assert _old_ts in rt_methods['publish_render']
     rt_methods['publish_render'] = rt_methods['publish_render'].replace(
         _old_ts, '        let timestamps = packet.render_timestamp_addresses(index);\n', 1)
-    _old_pub = """            if flight.doomed.is_none() {
-                self.publish_render_stamps(state, &flight);
-            }
-"""
+    _old_pub = '                self.publish_render_stamps(state, &flight);\n'
     assert _old_pub in rt_methods['retire_render_head']
     rt_methods['retire_render_head'] = rt_methods['retire_render_head'].replace(_old_pub, '', 1)
 
@@ -216,6 +214,15 @@ def build_harness(mutation=None):
         old = 'drop(state.recheck.take());'
         assert old in rt_methods['stop']
         rt_methods['stop'] = rt_methods['stop'].replace(old, 'let _ = state;', 1)
+    elif mutation == 'charge-stopped-compute':
+        old = 'if done.doomed.is_none() {'
+        assert old in rt_methods['service_locked']
+        rt_methods['service_locked'] = rt_methods['service_locked'].replace(old, 'if true {', 1)
+    elif mutation == 'charge-stopped-render':
+        old = 'if flight.doomed.is_none() {\n                self.charge('
+        assert old in rt_methods['retire_render_head']
+        rt_methods['retire_render_head'] = rt_methods['retire_render_head'].replace(
+            old, 'if true {\n                self.charge(', 1)
     elif mutation is not None:
         raise ValueError(f'unknown mutation: {mutation}')
 
@@ -561,6 +568,9 @@ mod gpu {{
             self.published_mask ^= 1u64 << slot;
         }}
         pub fn retire(&self, _slot: usize) -> Result<bool> {{ Ok(true) }}
+        pub fn stage_times(&self, slot: usize) -> Result<[u64; 2]> {{
+            Ok([slot as u64 + 1, slot as u64 + 2])
+        }}
         pub fn registered(&self, slot: usize) -> Result<bool> {{
             Ok(self.registered_mask & (1u64 << slot) != 0)
         }}
@@ -729,6 +739,7 @@ mod render {{
         pub last_buffer_op: StdMutex<Option<Option<BufferOp>>>,
         pub fail_prepare: StdMutex<Option<Error>>,
         pub last_served: AtomicU64,
+        pub charged: StdMutex<Vec<(crate::Engine, [u64; 2])>>,
     }}
     impl QueueRender {{
         pub fn new() -> Arc<Self> {{
@@ -740,7 +751,11 @@ mod render {{
                 last_buffer_op: StdMutex::new(None),
                 fail_prepare: StdMutex::new(None),
                 last_served: AtomicU64::new(0),
+                charged: StdMutex::new(Vec::new()),
             }})
+        }}
+        pub fn charge(&self, engine: crate::Engine, times: [u64; 2]) {{
+            self.charged.lock().unwrap().push((engine, times));
         }}
         pub fn last_served(&self) -> u64 {{
             self.last_served.load(Ordering::Relaxed)
@@ -826,6 +841,9 @@ struct GpuVa(u64);
 impl GpuVa {{
     fn get(&self) -> u64 {{ self.0 }}
 }}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Engine {{ Vertex, Fragment, Compute }}
 
 struct Packet {{
     vm: mmu::Vm,
@@ -2174,6 +2192,53 @@ fn test_deferred_fragment_is_published_only_after_a_successful_predecessor() {{
     }}
 }}
 
+fn test_finished_stages_are_charged_once_and_stopped_ones_never() {{
+    for stopped in [false, true] {{
+        reset_clock();
+        let rt = Runtime::new();
+        let queue = render::QueueRender::new();
+        let pkt = Packet::compute_then_render(mmu::Vm::new(1), queue.clone());
+        let charged = || queue.charged.lock().unwrap().clone();
+        let times = |slot: usize| [slot as u64 + 1, slot as u64 + 2];
+        assert_eq!(rt.submit(pkt.clone()), Ok(()));
+        let compute = {{
+            let mut g = rt.state.lock();
+            let s = g.as_mut().unwrap();
+            if stopped {{ s.inflight[0].doomed = Some(EIO); }}
+            s.inflight[0].slot
+        }};
+        rt.service();
+        assert_eq!(charged(), [], "a running command is not charged");
+        {{
+            let g = rt.state.lock();
+            let root = &g.as_ref().unwrap().root;
+            root.compute_stamp.store(0x100, Ordering::SeqCst);
+            root.compute_retired.store(1, Ordering::SeqCst);
+        }}
+        rt.service();
+        let mut expected = Vec::new();
+        if !stopped {{ expected.push((Engine::Compute, times(compute))); }}
+        assert_eq!(charged(), expected);
+
+        let slots = {{
+            let mut g = rt.state.lock();
+            let s = g.as_mut().unwrap();
+            assert_eq!(s.rendering.len(), 1);
+            if stopped {{ s.rendering[0].doomed = Some(EIO); }}
+            s.root.render_done_flags[TILER].store(true, Ordering::SeqCst);
+            s.root.render_done_flags[FRAGMENT].store(true, Ordering::SeqCst);
+            s.rendering[0].slots
+        }};
+        rt.service();
+        rt.service();
+        if !stopped {{
+            expected.push((Engine::Vertex, times(slots[TILER])));
+            expected.push((Engine::Fragment, times(slots[FRAGMENT])));
+        }}
+        assert_eq!(charged(), expected);
+    }}
+}}
+
 fn test_clpc_cap_holds_the_performance_ceiling() {{
     // The CLPC low-power GPU cap: active follows the busy hold, the Globals ceilings follow
     // the cap's level (written only on a change), and no cap never writes them.
@@ -2295,6 +2360,7 @@ fn main() {{
     test_pmp_floor_follows_work_in_flight();
     test_last_free_pool_slot_waits_for_the_rest_to_settle();
     test_clpc_cap_holds_the_performance_ceiling();
+    test_finished_stages_are_charged_once_and_stopped_ones_never();
     test_render_transient_ebusy_precheck_retries_without_prepare_churn();
     test_render_transient_ebusy_after_prepare_unwinds_cleanly();
     test_compute_tail_retirement_without_another_notification();
@@ -2314,7 +2380,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 22 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 23 cases passed");
 }}
 '''
 

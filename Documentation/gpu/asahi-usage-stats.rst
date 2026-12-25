@@ -36,6 +36,11 @@ timestamp microsequence operations run even when the application requests no
 timestamp output. Internal buffers were already allocated for each command;
 fdinfo never reads an application's timestamp buffer.
 
+On firmware 27.2 G13 and G14 run the commands of all files on one firmware queue
+per engine, which can overlap them. That backend reads the same cells when a
+command retires and unions overlapping stage intervals per file
+(``Client::add_union``). A command the firmware stopped contributes nothing.
+
 The G15 and native G16 backends reuse the internal timestamp cells already read
 by their successful retirement statistics path. The shared G17 execution backend,
 including T6040/G16S and T8140/G17P, charges the timestamp pairs delivered by its

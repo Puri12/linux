@@ -48,6 +48,7 @@ use crate::{
     hw, mmu, queue,
     m3::m3_submit::{Command, Packet},
     stats::{QualifiedReader, StatsSnapshot},
+    usage::Engine,
 };
 
 /// `Readout::util_source` for `sysfs.c`: the power controller's GPU-busy percentage, which has
@@ -1914,6 +1915,15 @@ impl Runtime {
         }
     }
 
+    /// Charges the retired command in pool slot `slot` to the DRM file that submitted it.
+    fn charge(&self, state: &State, packet: &Packet, slot: usize, engine: Engine) {
+        let Some(queue) = packet.render_queue.as_ref() else { return };
+        match state.pool.stage_times(slot) {
+            Ok(times) => queue.charge(engine, times),
+            Err(err) => dev_err!(self.dev, "GPU: stage times not readable {:?}\n", err),
+        }
+    }
+
     fn retire_slot(&self, state: &mut State, slot: usize) {
         match state.pool.retire(slot) {
             Ok(true) => {}
@@ -1992,6 +2002,10 @@ impl Runtime {
             }
             if flight.doomed.is_none() {
                 self.publish_render_stamps(state, &flight);
+                self.charge(state, &flight.packet, flight.slots[TILER], Engine::Vertex);
+                if matches!(flight.fragment, FragmentFlight::Published(_)) {
+                    self.charge(state, &flight.packet, flight.slots[FRAGMENT], Engine::Fragment);
+                }
             }
             self.retire_slot(state, flight.slots[TILER]);
             if matches!(flight.fragment, FragmentFlight::Published(_)) {
@@ -2525,6 +2539,9 @@ impl Runtime {
                     // queue order, so a backlog of slow commands is progress, not a hang.
                     if let Some(next) = state.inflight.first_mut() {
                         next.started = Instant::now();
+                    }
+                    if done.doomed.is_none() {
+                        self.charge(state, &done.packet, done.slot, Engine::Compute);
                     }
                     self.retire_slot(state, done.slot);
                     if let Some(err) = done.doomed {
@@ -3261,9 +3278,11 @@ impl gpu::Gpu for Backend {
     }
     fn new_queue(&self, vm: mmu::Vm, ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
         ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>, priority: u32,
-        usc_exec_base: u64, _usage: Arc<crate::usage::Client>) -> Result<KBox<dyn queue::Queue>> {
-        let render = Arc::new(render::QueueRender::new(self.graph.clone(), ualloc, ualloc_priv.clone())?,
-                              GFP_KERNEL)?;
+        usc_exec_base: u64, usage: Arc<crate::usage::Client>) -> Result<KBox<dyn queue::Queue>> {
+        let render = Arc::new(
+            render::QueueRender::new(self.graph.clone(), ualloc, ualloc_priv.clone(), usage)?,
+            GFP_KERNEL,
+        )?;
         // One single-runqueue scheduler per logical queue, matching G15/G16: avoids cross-queue
         // drm_sched starvation and pending_list HoL-blocking while Runtime::pick_pending handles
         // priority ordering with aging.
