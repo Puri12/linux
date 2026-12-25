@@ -308,3 +308,19 @@ Description:
 		  whenever `util_device_percent` is 0 for a GPU at rest.
 		- `busy_ns` and `temperature_raw` are unsupported. `utilisation_samples`
 		  and `utilisation_host_ns` read 0.
+
+What:		/sys/class/drm/card*/device/gpu_busy_percent
+Date:		December 2026
+Contact:	Asahi Linux GPU driver maintainers
+Description:
+		How much of what the GPU can do it does, as one integer from
+		0 to 100: `util_device_percent` of agx_stats, scaled by
+		`achieved_frequency_hz` over the highest frequency of the
+		GPU's performance states. A GPU that is off or without work
+		reads 0. A read fails with ENODATA while either value is not
+		valid, and never wakes the GPU.
+
+		Present on M1 and M2 GPUs (G13 and G14) on firmware 27.2
+		only, unless `aurora.stats_export` is 0.
+
+		Access: Read-only (mode 0444).

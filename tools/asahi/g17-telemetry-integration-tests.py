@@ -689,6 +689,9 @@ struct notifier_block { int (*notifier_call)(struct notifier_block*,unsigned lon
 #define ENODEV 19
 #define ENOMEM 12
 #define EINVAL 22
+#define ENODATA 61
+#define min_t(t,a,b) ((t)(a)<(t)(b)?(t)(a):(t)(b))
+#define DIV64_U64_ROUND_CLOSEST(a,b) (((a)+(b)/2)/(b))
 #define PAGE_SHIFT 12
 static u32 submitted_pct;
 static unsigned int limit_writes;
@@ -837,7 +840,29 @@ int main(void) {
     limits.client_limit=0;
     assert(limit_stats->limit_attr.show(&dev,&limit_stats->limit_attr,pct)==2 && !strcmp(pct,"0\n"));
     asahi_sysfs_unregister(&dev,handle);
-    for(int failure=1;failure<=2;failure++) {
+    /* gpu_busy_percent: only where the backend names its highest frequency. */
+    created=0;current=(struct asahi_qualified_stats){0};
+    assert(!asahi_sysfs_register(&dev,&snap,1,&memory,&handle,read_stats,suspend_stats,NULL));
+    assert(created==3);asahi_sysfs_unregister(&dev,handle);
+    created=0;current.max_frequency_hz=1296000000;
+    assert(!asahi_sysfs_register(&dev,&snap,0,&memory,&handle,read_stats,suspend_stats,NULL));
+    assert(created==3);asahi_sysfs_unregister(&dev,handle);
+    created=0;
+    assert(!asahi_sysfs_register(&dev,&snap,1,&memory,&handle,read_stats,suspend_stats,NULL));
+    assert(created==4);
+    struct asahi_stats_attribute *busy_stats=handle;
+    static const struct { u32 util,pstate,device;u64 hz;const char *shown; } busy[]={
+        {1,1,80,388800000,"24\n"},{1,1,100,1296000000,"100\n"},{1,1,0,0,"0\n"},{1,1,100,1400000000,"100\n"},
+        {0,1,80,388800000,NULL},{2,1,80,388800000,NULL},{1,2,80,388800000,NULL},
+    };
+    for(unsigned i=0;i<sizeof(busy)/sizeof(*busy);i++) {
+        current.util_status=busy[i].util;current.pstate_status=busy[i].pstate;
+        current.device=busy[i].device;current.achieved_frequency_hz=busy[i].hz;
+        ssize_t n=busy_stats->busy_attr.show(&dev,&busy_stats->busy_attr,now);
+        assert(busy[i].shown?n>0 && !strcmp(now,busy[i].shown):n==-ENODATA);
+    }
+    asahi_sysfs_unregister(&dev,handle);
+    for(int failure=1;failure<=4;failure++) {
         created=0;fail_file=failure;handle=NULL;
         assert(asahi_sysfs_register(&dev,&snap,1,&memory,&handle,read_stats,suspend_stats,NULL)==-12);
         assert(registered==removed);
@@ -949,10 +974,13 @@ fn write_power(_: &super::Firmware, f:&mut kernel::fmt::Formatter<'_>)->kernel::
     pieces += [line for line in header.splitlines() if line.startswith('typedef')]
     for signature in ['struct asahi_stats_snapshot', 'struct asahi_gpu_memory', 'struct asahi_stats_attribute']:
         pieces.append(item(source, signature) + ';')
+    # A baseline with qualified statistics calls the current formatter for them.
+    pieces.append('static ssize_t agx_qualified_stats_show(struct asahi_stats_attribute *stats, char *buf);')
     pieces.append(item(baseline, 'static ssize_t agx_stats_show').replace('agx_stats_show(', 'old_agx_stats_show(', 1))
     pieces += [line for line in source.splitlines() if line.startswith('static DEFINE_MUTEX(asahi_limit_lock)')]
     for signature in ['static const char *asahi_stats_quality', 'static ssize_t agx_qualified_stats_show',
-                      'static int asahi_stats_pm_notify', 'static ssize_t agx_stats_show',
+                      'static ssize_t gpu_busy_percent_show', 'static int asahi_stats_pm_notify',
+                      'static ssize_t agx_stats_show',
                       'static ssize_t gpu_mem_limit_pct_show', 'static ssize_t gpu_mem_limit_pct_store',
                       'int asahi_sysfs_register(', 'void asahi_sysfs_unregister(']:
         pieces.append(item(source, signature))

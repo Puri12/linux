@@ -56,6 +56,8 @@ struct asahi_stats_attribute {
 	struct device_attribute attr;
 	struct device_attribute memory_attr;
 	struct device_attribute limit_attr;
+	struct device_attribute busy_attr;
+	bool has_busy;
 	const struct asahi_stats_snapshot *snapshot;
 	const struct asahi_gpu_memory *memory;
 	bool export_enabled;
@@ -167,6 +169,26 @@ static ssize_t agx_qualified_stats_show(struct asahi_stats_attribute *stats, cha
 			   (unsigned long long)snap.util_samples,
 			   (unsigned long long)snap.util_host_ns);
 	return n;
+}
+
+/*
+ * How much of what the GPU can do it does: its busy share, scaled by the
+ * frequency it ran at. One integer from 0 to 100, as on amdgpu.
+ */
+static ssize_t gpu_busy_percent_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct asahi_stats_attribute *stats =
+		container_of(attr, struct asahi_stats_attribute, busy_attr);
+	struct asahi_qualified_stats snap;
+	u64 busy;
+
+	stats->read(stats->snapshot, &snap);
+	if (snap.util_status != 1 || snap.pstate_status != 1 || !snap.max_frequency_hz)
+		return -ENODATA;
+	busy = DIV64_U64_ROUND_CLOSEST(snap.device * snap.achieved_frequency_hz,
+				       snap.max_frequency_hz);
+	return sysfs_emit(buf, "%u\n", (u32)min_t(u64, busy, 100));
 }
 
 static int asahi_stats_pm_notify(struct notifier_block *nb, unsigned long action, void *unused)
@@ -326,7 +348,7 @@ int asahi_sysfs_register(struct device *dev, const void *snapshot,
 
 	BUILD_BUG_ON(offsetof(struct asahi_qualified_stats, util_host_ns) != 24);
 	BUILD_BUG_ON(offsetof(struct asahi_qualified_stats, busy_ns) != 56);
-	BUILD_BUG_ON(sizeof(struct asahi_qualified_stats) != 96);
+	BUILD_BUG_ON(sizeof(struct asahi_qualified_stats) != 104);
 	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, refused) != 24);
 	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, client_limit) != 40);
 	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, user_kept) != 48);
@@ -374,35 +396,47 @@ int asahi_sysfs_register(struct device *dev, const void *snapshot,
 	stats->limit_attr.show = gpu_mem_limit_pct_show;
 	stats->limit_attr.store = gpu_mem_limit_pct_store;
 
+	/* Only for a backend that names its highest frequency. */
+	if (export_enabled && read) {
+		struct asahi_qualified_stats snap;
+
+		read(snapshot, &snap);
+		stats->has_busy = snap.max_frequency_hz;
+	}
+	sysfs_attr_init(&stats->busy_attr.attr);
+	stats->busy_attr.attr.name = "gpu_busy_percent";
+	stats->busy_attr.attr.mode = 0444;
+	stats->busy_attr.show = gpu_busy_percent_show;
+
 	ret = device_create_file(dev, &stats->attr);
-	if (ret) {
-		if (stats->suspend)
-			unregister_pm_notifier(&stats->pm_notifier);
-		kfree(stats);
-		return ret;
-	}
-
+	if (ret)
+		goto err_free;
 	ret = device_create_file(dev, &stats->memory_attr);
-	if (ret) {
-		device_remove_file(dev, &stats->attr);
-		if (stats->suspend)
-			unregister_pm_notifier(&stats->pm_notifier);
-		kfree(stats);
-		return ret;
-	}
-
+	if (ret)
+		goto err_attr;
 	ret = device_create_file(dev, &stats->limit_attr);
-	if (ret) {
-		device_remove_file(dev, &stats->memory_attr);
-		device_remove_file(dev, &stats->attr);
-		if (stats->suspend)
-			unregister_pm_notifier(&stats->pm_notifier);
-		kfree(stats);
-		return ret;
+	if (ret)
+		goto err_memory;
+	if (stats->has_busy) {
+		ret = device_create_file(dev, &stats->busy_attr);
+		if (ret)
+			goto err_limit;
 	}
 
 	*handle = stats;
 	return 0;
+
+err_limit:
+	device_remove_file(dev, &stats->limit_attr);
+err_memory:
+	device_remove_file(dev, &stats->memory_attr);
+err_attr:
+	device_remove_file(dev, &stats->attr);
+err_free:
+	if (stats->suspend)
+		unregister_pm_notifier(&stats->pm_notifier);
+	kfree(stats);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(asahi_sysfs_register);
 
@@ -458,6 +492,8 @@ void asahi_sysfs_unregister(struct device *dev, void *handle)
 	if (stats->suspend)
 		unregister_pm_notifier(&stats->pm_notifier);
 	/* Removal drains active show callbacks before either allocation dies. */
+	if (stats->has_busy)
+		device_remove_file(dev, &stats->busy_attr);
 	device_remove_file(dev, &stats->limit_attr);
 	device_remove_file(dev, &stats->memory_attr);
 	device_remove_file(dev, &stats->attr);

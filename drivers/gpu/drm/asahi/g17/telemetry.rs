@@ -47,13 +47,16 @@ pub(crate) struct Readout {
     pub(crate) power_mw: u32,
     /// [`UNAVAILABLE`] is shown as unsupported: no other firmware reports power.
     pub(crate) power_status: u32,
+    /// Highest frequency of the performance states, for `gpu_busy_percent` (G13/G14 on 27.2);
+    /// zero: no such file.
+    pub(crate) max_frequency_hz: u64,
 }
 
 const _: () = {
     assert!(core::mem::offset_of!(Readout, util_host_ns) == 24);
     assert!(core::mem::offset_of!(Readout, busy_ns) == 56);
     assert!(core::mem::offset_of!(Readout, requested_frequency_hz) == 80);
-    assert!(core::mem::size_of::<Readout>() == 96);
+    assert!(core::mem::size_of::<Readout>() == 104);
 };
 
 const TIMER_HZ: u64 = 24_000_000;
@@ -584,6 +587,7 @@ mod tests {
         requested_frequency_hz: 0,
         power_mw: 0,
         power_status: UNAVAILABLE,
+        max_frequency_hz: 0,
     };
 
     fn ticks_ns(ticks: u64) -> u64 {

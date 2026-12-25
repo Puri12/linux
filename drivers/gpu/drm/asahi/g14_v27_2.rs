@@ -1317,29 +1317,28 @@ impl PinnedDrop for Runtime {
 impl Runtime {
     pub(crate) fn healthy(&self) -> bool { self.healthy.load(Ordering::Acquire) }
 
-    /// The last power tick's busy share and performance state, and the highest frequency (zero
-    /// once the runtime has stopped).
-    fn read_stats(&self) -> (Readout, u64) {
+    /// The last power tick's busy share, performance state and power.
+    fn read_stats(&self) -> Readout {
         let mut out = Readout {
             util_source: UTIL_SOURCE_POWER_TICK,
             busy_status: telemetry::UNSUPPORTED,
             ..Readout::default()
         };
         let guard = self.state.lock();
-        let Some(state) = Option::as_ref(&*guard) else { return (out, 0) };
+        let Some(state) = Option::as_ref(&*guard) else { return out };
         let top = state.root.top_pstate();
-        let max_hz = state.root.pstate_hz(top);
+        out.max_frequency_hz = state.root.pstate_hz(top);
         if !self.healthy() || self.asleep.load(Ordering::Acquire) || state.hardware_unreachable {
-            return (out, max_hz);
+            return out;
         }
         let words = match state.root.usage_words() {
             Ok(Some(words)) => words,
             Ok(None) => {
                 (out.util_status, out.pstate_status) = (telemetry::STALE, telemetry::STALE);
                 out.power_status = telemetry::STALE;
-                return (out, max_hz);
+                return out;
             }
-            Err(_) => return (out, max_hz),
+            Err(_) => return out,
         };
         let idle_ns = (!state.gpu_busy_held)
             .then(|| (Instant::<Monotonic>::now() - state.idle_since).as_nanos());
@@ -1358,7 +1357,7 @@ impl Runtime {
             out.requested_frequency_hz =
                 g14_v27_2_abi::target_hz(target, |s| state.root.pstate_hz(s));
         }
-        (out, max_hz)
+        out
     }
 
     /// Runs the service once more: the DRM scheduler's job timeout calls this, so a command the
@@ -3032,17 +3031,17 @@ impl State {
 pub(crate) struct StatsReader(Arc<Runtime>);
 
 impl StatsReader {
-    pub(crate) fn read(&self) -> Readout { self.0.read_stats().0 }
+    pub(crate) fn read(&self) -> Readout { self.0.read_stats() }
 
     /// Nothing to end at a system sleep: every read stands for itself.
     pub(crate) fn suspend(&self, _suspended: bool) {}
 
     pub(crate) fn frequency(&self) -> Option<(Option<u64>, u64)> {
-        let (view, max_hz) = self.0.read_stats();
+        let view = self.0.read_stats();
         let current = (view.pstate_status == telemetry::VALID
             && (view.achieved_frequency_hz != 0 || view.pstate == 0))
             .then_some(view.achieved_frequency_hz);
-        (max_hz != 0).then_some((current, max_hz))
+        (view.max_frequency_hz != 0).then_some((current, view.max_frequency_hz))
     }
 }
 
