@@ -917,6 +917,20 @@ impl RootV27_2 {
         Ok((words, power, false))
     }
 
+    /// The GPU-busy percentage and the performance state of the last power tick, from memory
+    /// only. `None` when every try met a tick in progress.
+    pub(crate) fn usage_words(&self) -> Result<Option<(u32, u32)>> {
+        const BUSY_PCT: usize = g14_v27_2_abi::perf_index("busy_pct");
+        const STATE: usize = g14_v27_2_abi::perf_index("state");
+        let (words, _, settled) = self.perf_snapshot()?;
+        Ok(settled.then_some((words[BUSY_PCT], words[STATE])))
+    }
+
+    /// The frequency of a performance state, in Hz; zero where the table has none.
+    pub(crate) fn pstate_hz(&self, state: u32) -> u64 {
+        self.graph.dyncfg.pwr.perf_states.get(state as usize).map_or(0, |s| u64::from(s.freq_hz))
+    }
+
     /// Logs the firmware's last operating-point decision (`perf_snapshot`), from memory only.
     fn log_perf(&self, dev: &device::Device) {
         use g14_v27_2_abi::{perf_index, perf_reason};

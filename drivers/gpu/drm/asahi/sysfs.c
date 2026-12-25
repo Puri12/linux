@@ -89,8 +89,14 @@ static ssize_t agx_qualified_stats_show(struct asahi_stats_attribute *stats, cha
 	n += sysfs_emit_at(buf, n, "utilisation_status %s\n",
 			   asahi_stats_quality(snap.util_status));
 	if (snap.util_status == 1) {
-		n += sysfs_emit_at(buf, n, "util_tiler_percent %u\n", snap.tiler);
-		n += sysfs_emit_at(buf, n, "util_renderer_percent %u\n", snap.renderer);
+		if (snap.util_source == 3) {
+			/* The power controller measures the GPU as a whole. */
+			n += sysfs_emit_at(buf, n, "util_tiler_percent unsupported\n"
+					   "util_renderer_percent unsupported\n");
+		} else {
+			n += sysfs_emit_at(buf, n, "util_tiler_percent %u\n", snap.tiler);
+			n += sysfs_emit_at(buf, n, "util_renderer_percent %u\n", snap.renderer);
+		}
 		n += sysfs_emit_at(buf, n, "util_device_percent %u\n", snap.device);
 	} else {
 		n += sysfs_emit_at(buf, n, "util_tiler_percent unsupported\n"
@@ -148,6 +154,7 @@ static ssize_t agx_qualified_stats_show(struct asahi_stats_attribute *stats, cha
 			   snap.util_source == 0 ? "firmware-statistics-tag-0x13" :
 			   snap.util_source == 1 ? "firmware-statistics-tag-0x04" :
 			   snap.util_source == 2 ? "unsupported" :
+			   snap.util_source == 3 ? "firmware-power-controller" :
 			   "unknown",
 			   (unsigned long long)snap.util_samples,
 			   (unsigned long long)snap.util_host_ns);

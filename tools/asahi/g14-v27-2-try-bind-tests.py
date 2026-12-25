@@ -1282,6 +1282,7 @@ struct State {{
     hardware_unreachable: bool,
     idle_off_allowed: bool,
     gpu_busy_held: bool,
+    idle_since: Instant<Monotonic>,
     clpc: Option<ClpcCap>,
     perf_ceiling: u32,
 }}
@@ -1363,6 +1364,7 @@ impl Runtime {{
                 hardware_unreachable: false,
                 idle_off_allowed: false,
                 gpu_busy_held: false,
+                idle_since: Instant::<Monotonic>::now(),
                 clpc: None,
                 perf_ceiling: 8,
             }})),

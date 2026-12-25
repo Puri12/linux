@@ -1025,6 +1025,7 @@ impl AsahiPlatformDriver {
         let crate::g14_v27_2::Started { backend, drm, binding, resources } =
             crate::g14_v27_2::start(pdev, cfg, chip)?;
         let gpu = backend.clone() as Arc<dyn gpu::Gpu>;
+        let stats = gpu.stats_snapshot();
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
         // SAFETY: The registration is stored in the platform data and unregistered when it is
         // dropped, after the backend has stopped the firmware.
@@ -1040,6 +1041,19 @@ impl AsahiPlatformDriver {
             "{:?} firmware 27.2 running; DRM device registered\n",
             cfg.gpu_gen
         );
+        // The GPU works without its statistics, so a failure only leaves the files out.
+        let raw_dev = pdev.as_ref().as_raw();
+        let (raw_dev, raw_stats) = match crate::sysfs_exports::register_qualified(
+            raw_dev,
+            stats.as_ref().map_or(core::ptr::null(), Arc::as_ptr),
+            stats.is_some() && module_parameters::stats_export.value() != 0,
+        ) {
+            Ok(handle) => (raw_dev, handle),
+            Err(error) => {
+                dev_warn!(pdev.as_ref(), "agx_stats not registered: {:?}\n", error);
+                (core::ptr::null_mut(), core::ptr::null_mut())
+            }
+        };
         Ok(AsahiPlatformDriverData {
             binding,
             _device: reg.device().into(),
@@ -1052,9 +1066,9 @@ impl AsahiPlatformDriver {
             g16: None,
             m3: None,
             g14_v27_2: Some(backend),
-            raw_dev: core::ptr::null_mut(),
-            raw_stats: core::ptr::null_mut(),
-            stats: None,
+            raw_dev,
+            raw_stats,
+            stats,
         })
     }
 

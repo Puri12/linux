@@ -38,7 +38,8 @@ pub(crate) struct Readout {
     pub(crate) achieved_frequency_hz: u64,
     pub(crate) busy_status: u32,
     /// Utilisation source selector for `sysfs.c`: 0 = tag 0x13 (G16S/G17P),
-    /// 1 = tag 0x04 (G15/M3 RTKit 2419), 2 = unsupported.
+    /// 1 = tag 0x04 (G15/M3 RTKit 2419), 2 = unsupported, 3 = power controller (G13/G14 on
+    /// 27.2: `device` only).
     pub(crate) util_source: u32,
 }
 

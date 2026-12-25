@@ -2006,6 +2006,27 @@ pub(crate) const POWER_SEQUENCE: usize = 0x5c4;
 pub(crate) const POWER_LIMIT_LOSS: usize = 0x558;
 pub(crate) const POWER_AVERAGE_MW: usize = 0x5e4;
 
+/// How long the GPU must have had no work before its busy share is zero by itself. The power
+/// tick stops with the GPU, so the last period's `busy_pct` would otherwise stay for good.
+pub(crate) const USAGE_IDLE_NS: i64 = 100_000_000;
+
+/// The GPU's busy share (percent) and performance state for `agx_stats`, from the words of the
+/// last power tick, each `None` when its word is out of range. `idle_ns` is the time since the
+/// last command retired, `None` while the firmware has work.
+pub(crate) fn usage(
+    busy_pct: u32,
+    state: u32,
+    top: u32,
+    idle_ns: Option<i64>,
+) -> (Option<u32>, Option<u32>) {
+    let busy = if idle_ns.is_some_and(|ns| ns >= USAGE_IDLE_NS) {
+        Some(0)
+    } else {
+        (busy_pct <= 100).then_some(busy_pct)
+    };
+    (busy, (state <= top).then_some(state))
+}
+
 #[cfg_attr(not(test), kunit_tests(asahi_g14_fw_queues))]
 #[cfg_attr(test, allow(dead_code))]
 mod tests {
@@ -3664,6 +3685,19 @@ mod tests {
         for code in [5, 10, 15, u32::MAX] {
             assert_eq!(perf_reason(code), "?");
         }
+    }
+
+    #[test]
+    fn usage_is_zero_only_once_the_gpu_is_idle() {
+        // Work in flight, or only just retired: the last tick's word.
+        assert_eq!(usage(74, 1, 6, None), (Some(74), Some(1)));
+        assert_eq!(usage(74, 1, 6, Some(USAGE_IDLE_NS - 1)), (Some(74), Some(1)));
+        // Idle: the word is left over from the last tick.
+        assert_eq!(usage(74, 0, 6, Some(USAGE_IDLE_NS)), (Some(0), Some(0)));
+        assert_eq!(usage(u32::MAX, 0, 6, Some(i64::MAX)), (Some(0), Some(0)));
+        // Words out of range are not reported.
+        assert_eq!(usage(100, 6, 6, None), (Some(100), Some(6)));
+        assert_eq!(usage(101, 7, 6, None), (None, None));
     }
 
     #[test]
