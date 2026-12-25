@@ -41,12 +41,19 @@ pub(crate) struct Readout {
     /// 1 = tag 0x04 (G15/M3 RTKit 2419), 2 = unsupported, 3 = power controller (G13/G14 on
     /// 27.2: `device` only).
     pub(crate) util_source: u32,
+    /// The power controller's operating point as a frequency (G13/G14 on 27.2); zero: none.
+    pub(crate) requested_frequency_hz: u64,
+    /// Firmware power estimate, while `power_status` is [`VALID`] (G13/G14 on 27.2).
+    pub(crate) power_mw: u32,
+    /// [`UNAVAILABLE`] is shown as unsupported: no other firmware reports power.
+    pub(crate) power_status: u32,
 }
 
 const _: () = {
     assert!(core::mem::offset_of!(Readout, util_host_ns) == 24);
     assert!(core::mem::offset_of!(Readout, busy_ns) == 56);
-    assert!(core::mem::size_of::<Readout>() == 80);
+    assert!(core::mem::offset_of!(Readout, requested_frequency_hz) == 80);
+    assert!(core::mem::size_of::<Readout>() == 96);
 };
 
 const TIMER_HZ: u64 = 24_000_000;
@@ -574,6 +581,9 @@ mod tests {
         achieved_frequency_hz: 0,
         busy_status: UNSUPPORTED,
         util_source: 0,
+        requested_frequency_hz: 0,
+        power_mw: 0,
+        power_status: UNAVAILABLE,
     };
 
     fn ticks_ns(ticks: u64) -> u64 {

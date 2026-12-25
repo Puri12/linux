@@ -284,9 +284,13 @@ Description:
 
 		- `utilisation_source` is `firmware-power-controller`.
 		- `util_device_percent` is the share of the controller's last
-		  period in which the GPU was busy. The controller stops with
-		  the GPU, so the driver reports 0 once no command has been in
-		  flight for 100 ms. There is no split by engine:
+		  period in which the GPU was busy, at the frequency it ran
+		  at: a GPU that draws a desktop in its lowest state can read
+		  80. Scale it by `achieved_frequency_hz` for a share of what
+		  the GPU can do. The controller stops with the GPU, so the
+		  driver reports 0 while the GPU is off (state 0) and once no
+		  command has been in flight for 100 ms. There is no split by
+		  engine:
 		  `util_tiler_percent` and `util_renderer_percent` read
 		  unsupported.
 		- `pstate` is the operating point the firmware last set, and
@@ -296,6 +300,11 @@ Description:
 		- The status words read stale when a read met a tick in
 		  progress, and unavailable around a system sleep, after a GPU
 		  failure, or for a word out of range.
-		- `busy_ns`, `requested_frequency_hz`, `power_mw` and
-		  `temperature_raw` are unsupported. `utilisation_samples`
+		- `requested_frequency_hz` is the operating point the firmware
+		  asked for after its limits. Between two states it is their
+		  average by the share of time the firmware gives each.
+		- `power_mw` is the firmware's own figure for the GPU power of
+		  its last period, not checked against a meter. It reads 0
+		  whenever `util_device_percent` is 0 for a GPU at rest.
+		- `busy_ns` and `temperature_raw` are unsupported. `utilisation_samples`
 		  and `utilisation_host_ns` read 0.

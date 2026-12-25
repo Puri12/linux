@@ -917,13 +917,15 @@ impl RootV27_2 {
         Ok((words, power, false))
     }
 
-    /// The GPU-busy percentage and the performance state of the last power tick, from memory
-    /// only. `None` when every try met a tick in progress.
-    pub(crate) fn usage_words(&self) -> Result<Option<(u32, u32)>> {
+    /// The words of the last power tick `g14_v27_2_abi::Usage` is made from, from memory only.
+    /// `None` when every try met a tick in progress.
+    pub(crate) fn usage_words(&self) -> Result<Option<[u32; 4]>> {
         const BUSY_PCT: usize = g14_v27_2_abi::perf_index("busy_pct");
         const STATE: usize = g14_v27_2_abi::perf_index("state");
+        const TARGET: usize = g14_v27_2_abi::perf_index("target");
+        const POWER_MW: usize = g14_v27_2_abi::perf_index("power_mw");
         let (words, _, settled) = self.perf_snapshot()?;
-        Ok(settled.then_some((words[BUSY_PCT], words[STATE])))
+        Ok(settled.then_some([words[BUSY_PCT], words[STATE], words[TARGET], words[POWER_MW]]))
     }
 
     /// The frequency of a performance state, in Hz; zero where the table has none.

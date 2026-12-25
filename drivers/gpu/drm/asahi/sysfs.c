@@ -122,8 +122,12 @@ static ssize_t agx_qualified_stats_show(struct asahi_stats_attribute *stats, cha
 	else
 		n += sysfs_emit_at(buf, n, "pstate %s\n",
 				   asahi_stats_quality(snap.pstate_status));
-	/* No host frequency request, measured power or temperature. */
-	n += sysfs_emit_at(buf, n, "requested_frequency_hz unsupported\n");
+	/* The host requests no frequency; one firmware reports its own target. */
+	if (snap.requested_frequency_hz)
+		n += sysfs_emit_at(buf, n, "requested_frequency_hz %llu\n",
+				   (unsigned long long)snap.requested_frequency_hz);
+	else
+		n += sysfs_emit_at(buf, n, "requested_frequency_hz unsupported\n");
 	/*
 	 * Firmwares with a pstate protocol (V26A428, T6041 25G83) report
 	 * the state the GPU runs at: its frequency is the achieved one. State 0
@@ -146,8 +150,12 @@ static ssize_t agx_qualified_stats_show(struct asahi_stats_attribute *stats, cha
 		n += sysfs_emit_at(buf, n, "busy_ns stale\n");
 	else
 		n += sysfs_emit_at(buf, n, "busy_ns unsupported\n");
-	n += sysfs_emit_at(buf, n, "power_mw unsupported\n"
-			   "temperature_raw unsupported\n");
+	if (snap.power_status == 1)
+		n += sysfs_emit_at(buf, n, "power_mw %u\n", snap.power_mw);
+	else
+		n += sysfs_emit_at(buf, n, "power_mw %s\n",
+				   snap.power_status == 2 ? "stale" : "unsupported");
+	n += sysfs_emit_at(buf, n, "temperature_raw unsupported\n");
 	n += sysfs_emit_at(buf, n, "utilisation_source %s\n"
 			   "utilisation_samples %llu\n"
 			   "utilisation_host_ns %llu\n",
@@ -318,7 +326,7 @@ int asahi_sysfs_register(struct device *dev, const void *snapshot,
 
 	BUILD_BUG_ON(offsetof(struct asahi_qualified_stats, util_host_ns) != 24);
 	BUILD_BUG_ON(offsetof(struct asahi_qualified_stats, busy_ns) != 56);
-	BUILD_BUG_ON(sizeof(struct asahi_qualified_stats) != 80);
+	BUILD_BUG_ON(sizeof(struct asahi_qualified_stats) != 96);
 	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, refused) != 24);
 	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, client_limit) != 40);
 	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, user_kept) != 48);

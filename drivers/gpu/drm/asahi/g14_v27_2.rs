@@ -1332,25 +1332,31 @@ impl Runtime {
         if !self.healthy() || self.asleep.load(Ordering::Acquire) || state.hardware_unreachable {
             return (out, max_hz);
         }
-        let (busy_pct, pstate) = match state.root.usage_words() {
+        let words = match state.root.usage_words() {
             Ok(Some(words)) => words,
             Ok(None) => {
                 (out.util_status, out.pstate_status) = (telemetry::STALE, telemetry::STALE);
+                out.power_status = telemetry::STALE;
                 return (out, max_hz);
             }
             Err(_) => return (out, max_hz),
         };
         let idle_ns = (!state.gpu_busy_held)
             .then(|| (Instant::<Monotonic>::now() - state.idle_since).as_nanos());
-        let (busy, pstate) = g14_v27_2_abi::usage(busy_pct, pstate, top, idle_ns);
-        if let Some(busy) = busy {
+        let usage = g14_v27_2_abi::Usage::new(words, top, idle_ns);
+        (out.power_status, out.power_mw) = (telemetry::VALID, usage.power_mw);
+        if let Some(busy) = usage.busy {
             out.util_status = telemetry::VALID;
             out.device = busy;
         }
-        if let Some(pstate) = pstate {
+        if let Some(pstate) = usage.state {
             out.pstate_status = telemetry::VALID;
             out.pstate = pstate;
             out.achieved_frequency_hz = state.root.pstate_hz(pstate);
+        }
+        if let Some(target) = usage.target {
+            out.requested_frequency_hz =
+                g14_v27_2_abi::target_hz(target, |s| state.root.pstate_hz(s));
         }
         (out, max_hz)
     }

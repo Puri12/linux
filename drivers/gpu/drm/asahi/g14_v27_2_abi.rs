@@ -2007,24 +2007,51 @@ pub(crate) const POWER_LIMIT_LOSS: usize = 0x558;
 pub(crate) const POWER_AVERAGE_MW: usize = 0x5e4;
 
 /// How long the GPU must have had no work before its busy share is zero by itself. The power
-/// tick stops with the GPU, so the last period's `busy_pct` would otherwise stay for good.
+/// tick stops with the GPU, so the last period's words would otherwise stay for good.
 pub(crate) const USAGE_IDLE_NS: i64 = 100_000_000;
 
-/// The GPU's busy share (percent) and performance state for `agx_stats`, from the words of the
-/// last power tick, each `None` when its word is out of range. `idle_ns` is the time since the
-/// last command retired, `None` while the firmware has work.
-pub(crate) fn usage(
-    busy_pct: u32,
-    state: u32,
-    top: u32,
-    idle_ns: Option<i64>,
-) -> (Option<u32>, Option<u32>) {
-    let busy = if idle_ns.is_some_and(|ns| ns >= USAGE_IDLE_NS) {
-        Some(0)
-    } else {
-        (busy_pct <= 100).then_some(busy_pct)
-    };
-    (busy, (state <= top).then_some(state))
+/// What `agx_stats` shows of the last power tick, each `None` when its word is out of range.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Usage {
+    /// The GPU's busy share, percent.
+    pub(crate) busy: Option<u32>,
+    /// The performance state the firmware last set; 0 is off.
+    pub(crate) state: Option<u32>,
+    /// The operating point the firmware asked for, in hundredths of a state.
+    pub(crate) target: Option<u32>,
+    /// The firmware's GPU power of the last period, mW.
+    pub(crate) power_mw: u32,
+}
+
+impl Usage {
+    /// From the words of the last tick. `idle_ns` is the time since the last command retired,
+    /// `None` while the firmware has work. A GPU that is off, or without work for
+    /// [`USAGE_IDLE_NS`], is neither busy nor drawing: its words are left over.
+    pub(crate) fn new(
+        [busy_pct, state, target, power_mw]: [u32; 4],
+        top: u32,
+        idle_ns: Option<i64>,
+    ) -> Self {
+        let idle = state == 0 || idle_ns.is_some_and(|ns| ns >= USAGE_IDLE_NS);
+        Self {
+            busy: if idle { Some(0) } else { (busy_pct <= 100).then_some(busy_pct) },
+            state: (state <= top).then_some(state),
+            target: (target <= top.saturating_mul(100)).then_some(target),
+            power_mw: if idle { 0 } else { power_mw },
+        }
+    }
+}
+
+/// The frequency of an operating point given in hundredths of a state: between two states the
+/// firmware alternates them by the fraction, so this is their time average. `hz` gives the
+/// frequency of a state.
+pub(crate) fn target_hz(target: u32, hz: impl Fn(u32) -> u64) -> u64 {
+    let (state, part) = (target / 100, u64::from(target % 100));
+    let low = hz(state);
+    if part == 0 {
+        return low;
+    }
+    (low * (100 - part) + hz(state + 1) * part) / 100
 }
 
 #[cfg_attr(not(test), kunit_tests(asahi_g14_fw_queues))]
@@ -3688,16 +3715,40 @@ mod tests {
     }
 
     #[test]
-    fn usage_is_zero_only_once_the_gpu_is_idle() {
-        // Work in flight, or only just retired: the last tick's word.
-        assert_eq!(usage(74, 1, 6, None), (Some(74), Some(1)));
-        assert_eq!(usage(74, 1, 6, Some(USAGE_IDLE_NS - 1)), (Some(74), Some(1)));
-        // Idle: the word is left over from the last tick.
-        assert_eq!(usage(74, 0, 6, Some(USAGE_IDLE_NS)), (Some(0), Some(0)));
-        assert_eq!(usage(u32::MAX, 0, 6, Some(i64::MAX)), (Some(0), Some(0)));
-        // Words out of range are not reported.
-        assert_eq!(usage(100, 6, 6, None), (Some(100), Some(6)));
-        assert_eq!(usage(101, 7, 6, None), (None, None));
+    fn usage_is_zero_once_the_gpu_is_off_or_idle() {
+        let usage = |busy, state, idle_ns| Usage::new([busy, state, 100, 900], 6, idle_ns);
+        // Work in flight, or only just retired: the last tick's words.
+        for idle_ns in [None, Some(USAGE_IDLE_NS - 1)] {
+            let u = usage(74, 1, idle_ns);
+            assert_eq!((u.busy, u.state, u.power_mw), (Some(74), Some(1), 900));
+        }
+        // Idle: the words are left over from the last tick.
+        let u = usage(74, 1, Some(USAGE_IDLE_NS));
+        assert_eq!((u.busy, u.state, u.power_mw), (Some(0), Some(1), 0));
+        // Off, however short: as well.
+        for idle_ns in [None, Some(0), Some(i64::MAX)] {
+            let u = usage(65, 0, idle_ns);
+            assert_eq!((u.busy, u.state, u.power_mw), (Some(0), Some(0), 0));
+        }
+    }
+
+    #[test]
+    fn usage_drops_words_out_of_range() {
+        assert_eq!(Usage::new([100, 6, 600, 1], 6, None),
+                   Usage { busy: Some(100), state: Some(6), target: Some(600), power_mw: 1 });
+        assert_eq!(Usage::new([101, 7, 601, 1], 6, None),
+                   Usage { busy: None, state: None, target: None, power_mw: 1 });
+    }
+
+    #[test]
+    fn target_frequency_is_the_average_of_the_two_states() {
+        let table = [0, 388_800_000, 486_000_000, 648_000_000];
+        let hz = |state: u32| table.get(state as usize).copied().unwrap_or(0);
+        assert_eq!(target_hz(0, hz), 0);
+        assert_eq!(target_hz(50, hz), 194_400_000);
+        assert_eq!(target_hz(100, hz), 388_800_000);
+        assert_eq!(target_hz(150, hz), 437_400_000);
+        assert_eq!(target_hz(300, hz), 648_000_000);
     }
 
     #[test]
