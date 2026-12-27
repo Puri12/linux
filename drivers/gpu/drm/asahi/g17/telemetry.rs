@@ -41,12 +41,15 @@ pub(crate) struct Readout {
     /// 1 = tag 0x04 (G15/M3 RTKit 2419), 2 = unsupported, 3 = power controller (G13/G14 on
     /// 27.2: `device` only).
     pub(crate) util_source: u32,
-    /// The power controller's operating point as a frequency (G13/G14 on 27.2); zero: none.
+    /// The operating point the firmware asked for as a frequency, while `requested_status` is
+    /// [`VALID`] (G13/G14 on 27.2).
     pub(crate) requested_frequency_hz: u64,
     /// Firmware power estimate, while `power_status` is [`VALID`] (G13/G14 on 27.2).
     pub(crate) power_mw: u32,
-    /// [`UNAVAILABLE`] is shown as unsupported: no other firmware reports power.
+    /// For this and `requested_status`, [`UNAVAILABLE`] is shown as unsupported: other
+    /// backends leave both at zero.
     pub(crate) power_status: u32,
+    pub(crate) requested_status: u32,
     /// Highest frequency of the performance states, for `gpu_busy_percent` (G13/G14 on 27.2);
     /// zero: no such file.
     pub(crate) max_frequency_hz: u64,
@@ -56,7 +59,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Readout, util_host_ns) == 24);
     assert!(core::mem::offset_of!(Readout, busy_ns) == 56);
     assert!(core::mem::offset_of!(Readout, requested_frequency_hz) == 80);
-    assert!(core::mem::size_of::<Readout>() == 104);
+    assert!(core::mem::size_of::<Readout>() == 112);
 };
 
 const TIMER_HZ: u64 = 24_000_000;
@@ -587,6 +590,7 @@ mod tests {
         requested_frequency_hz: 0,
         power_mw: 0,
         power_status: UNAVAILABLE,
+        requested_status: UNAVAILABLE,
         max_frequency_hz: 0,
     };
 

@@ -833,6 +833,8 @@ struct Inflight {
     started: Instant<Monotonic>,
     /// Set when the firmware stopped this command: it fails its packet when it leaves the queue.
     doomed: Option<Error>,
+    /// The firmware stopped this very command, not another one of its packet.
+    stopped: bool,
     _bind: mmu::VmBind,
 }
 
@@ -855,6 +857,8 @@ struct RenderFlight {
     fragment: FragmentFlight,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
+    /// The stages (tiler, fragment) that had ended when a recovery doomed the render.
+    ended: [bool; 2],
     publication_error: Option<Error>,
 }
 
@@ -1053,8 +1057,10 @@ struct State {
     auto_pm: g14_v27_2_abi::AutoPmState,
     /// Set while a PMGR fabric/DCS busy reference is held for active GPU work.
     gpu_busy_held: bool,
-    /// When `gpu_busy_held` was last cleared (or the runtime started).
-    idle_since: Instant<Monotonic>,
+    /// When the last command retired; `None` before the first one after a start or a sleep.
+    last_work: Option<Instant<Monotonic>>,
+    /// Whether the power tick's words are of the work in flight.
+    tick: g14_v27_2_abi::TickWatch,
     /// The CLPC low-power GPU cap, told when `gpu_busy_held` changes.
     clpc: Option<ClpcCap>,
     /// The performance state the Globals ceilings hold (the top state until the cap lowers it).
@@ -1138,8 +1144,20 @@ impl State {
         !self.inflight.is_empty() || !self.rendering.is_empty()
     }
 
+    /// Whether the GPU has had no work for `USAGE_IDLE_NS`.
+    fn idle(&self) -> bool {
+        !self.gpu_busy_held && self.last_work.is_none_or(|at| {
+            at.elapsed() >= Delta::from_nanos(g14_v27_2_abi::USAGE_IDLE_NS)
+        })
+    }
+
     fn ensure_gpu_busy(&mut self) -> Result {
         if !self.gpu_busy_held {
+            // The words of the last tick are from before this work. A count that can't be
+            // read keeps `read_stats` from reading the words as well.
+            if let (true, Ok(sequence)) = (self.idle(), self.root.tick_sequence()) {
+                self.tick.restart(sequence);
+            }
             pmgr_gpu_busy_get()?;
             self.gpu_busy_held = true;
             pmp_floor_gpu_activity(true);
@@ -1154,7 +1172,6 @@ impl State {
         if !self.running() && self.gpu_busy_held {
             pmgr_gpu_busy_put();
             self.gpu_busy_held = false;
-            self.idle_since = Instant::<Monotonic>::now();
             pmp_floor_gpu_activity(false);
             if let Some(clpc) = &self.clpc {
                 clpc.set_active(false);
@@ -1318,32 +1335,36 @@ impl PinnedDrop for Runtime {
 impl Runtime {
     pub(crate) fn healthy(&self) -> bool { self.healthy.load(Ordering::Acquire) }
 
-    /// The last power tick's busy share, performance state and power.
-    fn read_stats(&self) -> Readout {
+    /// The busy share, performance state, target and power of the last power tick, and the
+    /// highest frequency (zero once the runtime has stopped).
+    fn read_stats(&self) -> (Readout, u64) {
         let mut out = Readout {
             util_source: UTIL_SOURCE_POWER_TICK,
             busy_status: telemetry::UNSUPPORTED,
             ..Readout::default()
         };
-        let guard = self.state.lock();
-        let Some(state) = Option::as_ref(&*guard) else { return out };
+        let mut guard = self.state.lock();
+        let Some(state) = Option::as_mut(&mut *guard) else { return (out, 0) };
         let top = state.root.top_pstate();
-        out.max_frequency_hz = state.root.pstate_hz(top);
+        let max_hz = state.root.pstate_hz(top);
+        out.max_frequency_hz = max_hz;
         if !self.healthy() || self.asleep.load(Ordering::Acquire) || state.hardware_unreachable {
-            return out;
+            return (out, max_hz);
         }
-        let words = match state.root.usage_words() {
-            Ok(Some(words)) => words,
-            Ok(None) => {
+        let Ok(tick) = state.root.usage_words() else { return (out, max_hz) };
+        let idle = state.idle();
+        let now = <Monotonic as kernel::time::ClockSource>::ktime_get();
+        let fresh = tick.is_some_and(|(sequence, _)| state.tick.fresh(sequence, now));
+        (out.util_samples, out.util_host_ns) = state.tick.last();
+        let words = match tick {
+            Some((_, words)) if idle || fresh => words,
+            _ => {
                 (out.util_status, out.pstate_status) = (telemetry::STALE, telemetry::STALE);
-                out.power_status = telemetry::STALE;
-                return out;
+                (out.power_status, out.requested_status) = (telemetry::STALE, telemetry::STALE);
+                return (out, max_hz);
             }
-            Err(_) => return out,
         };
-        let idle_ns = (!state.gpu_busy_held)
-            .then(|| (Instant::<Monotonic>::now() - state.idle_since).as_nanos());
-        let usage = g14_v27_2_abi::Usage::new(words, top, idle_ns);
+        let usage = g14_v27_2_abi::Usage::new(words, top, idle);
         (out.power_status, out.power_mw) = (telemetry::VALID, usage.power_mw);
         if let Some(busy) = usage.busy {
             out.util_status = telemetry::VALID;
@@ -1355,10 +1376,11 @@ impl Runtime {
             out.achieved_frequency_hz = state.root.pstate_hz(pstate);
         }
         if let Some(target) = usage.target {
+            out.requested_status = telemetry::VALID;
             out.requested_frequency_hz =
                 g14_v27_2_abi::target_hz(target, |s| state.root.pstate_hz(s));
         }
-        out
+        (out, max_hz)
     }
 
     /// Runs the service once more: the DRM scheduler's job timeout calls this, so a command the
@@ -1760,7 +1782,8 @@ impl Runtime {
         // Commit ownership before the firmware can see the new work.
         let flight = Inflight {
             packet: packet.clone(), last, stamp, slot, ordinal,
-            publication_error: None, started: Instant::now(), doomed: None, _bind: bind,
+            publication_error: None, started: Instant::now(), doomed: None, stopped: false,
+            _bind: bind,
         };
         if let Err(err) = state.inflight.push(flight, GFP_KERNEL) {
             drop(submission);
@@ -1860,7 +1883,7 @@ impl Runtime {
             fragment: fs_post.as_ref().map_or(FragmentFlight::Pending(fs_work),
                 |post| FragmentFlight::Published(post.target())),
             started: Instant::now(),
-            doomed: None, publication_error: None,
+            doomed: None, ended: [false; 2], publication_error: None,
         };
         if state.rendering.push_within_capacity(flight).is_err() {
             drop(ta_post);
@@ -1915,7 +1938,9 @@ impl Runtime {
         }
     }
 
-    /// Charges the retired command in pool slot `slot` to the DRM file that submitted it.
+    /// Charges the retired command in pool slot `slot` to the DRM file that submitted it. The
+    /// file's union needs an engine's commands in the order they started, which is the order of
+    /// its one firmware queue and of their retirement.
     fn charge(&self, state: &State, packet: &Packet, slot: usize, engine: Engine) {
         let Some(queue) = packet.render_queue.as_ref() else { return };
         match state.pool.stage_times(slot) {
@@ -1935,6 +1960,7 @@ impl Runtime {
         }
         state.busy &= !(1 << slot);
         state.retired += 1;
+        state.last_work = Some(Instant::<Monotonic>::now());
     }
 
     fn retire_render(&self, state: &mut State) -> Result {
@@ -2002,10 +2028,15 @@ impl Runtime {
             }
             if flight.doomed.is_none() {
                 self.publish_render_stamps(state, &flight);
+            }
+            // A stage that ended before a recovery stopped the other one ran all the same.
+            if flight.doomed.is_none() || flight.ended[TILER] {
                 self.charge(state, &flight.packet, flight.slots[TILER], Engine::Vertex);
-                if matches!(flight.fragment, FragmentFlight::Published(_)) {
-                    self.charge(state, &flight.packet, flight.slots[FRAGMENT], Engine::Fragment);
-                }
+            }
+            if flight.ended[FRAGMENT] || (flight.doomed.is_none()
+                && matches!(flight.fragment, FragmentFlight::Published(_)))
+            {
+                self.charge(state, &flight.packet, flight.slots[FRAGMENT], Engine::Fragment);
             }
             self.retire_slot(state, flight.slots[TILER]);
             if matches!(flight.fragment, FragmentFlight::Published(_)) {
@@ -2114,7 +2145,16 @@ impl Runtime {
                     let packet = state.rendering[index].packet.clone();
                     self.reserve_kept(state, &packet)?;
                 }
-                for flight in state.rendering.iter_mut() { flight.doomed.get_or_insert(error); }
+                for flight in state.rendering.iter_mut() {
+                    if flight.doomed.is_none() {
+                        // The firmware writes a stamp only when the stage ends normally. Its
+                        // retired position can follow later, before the render leaves here.
+                        let ended = |dm: usize| state.root.render_queue(dm).1 >= flight.stamps[dm];
+                        let published = matches!(flight.fragment, FragmentFlight::Published(_));
+                        flight.ended = [ended(TILER), published && ended(FRAGMENT)];
+                    }
+                    flight.doomed.get_or_insert(error);
+                }
                 let flight = state.rendering.get(render_index.ok_or(EIO)?).ok_or(EIO)?;
                 latch_guilty(&flight.packet, error);
                 Blamed { owner: flight.packet.owner,
@@ -2130,6 +2170,7 @@ impl Runtime {
                 let owned = |f: &&mut Inflight| Arc::ptr_eq(&f.packet, &packet);
                 for flight in state.inflight.iter_mut().filter(owned) {
                     flight.doomed.get_or_insert(error);
+                    flight.stopped |= flight.ordinal == stopped;
                 }
                 latch_guilty(&packet, error);
                 Blamed { owner: packet.owner, stamps: [stamp, state.queue_stamp()],
@@ -2540,7 +2581,7 @@ impl Runtime {
                     if let Some(next) = state.inflight.first_mut() {
                         next.started = Instant::now();
                     }
-                    if done.doomed.is_none() {
+                    if !done.stopped {
                         self.charge(state, &done.packet, done.slot, Engine::Compute);
                     }
                     self.retire_slot(state, done.slot);
@@ -2825,6 +2866,7 @@ impl Runtime {
             self.asleep.store(false, Ordering::Release);
             return;
         };
+        state.last_work = None;
         #[cfg(CONFIG_APPLE_SOC_SLEEP)]
         if let Some(commit) = state.commit_stop.take() {
             // SAFETY: `dev` was registered in `sleep_prepare`; `commit` stays live until after
@@ -3048,17 +3090,17 @@ impl State {
 pub(crate) struct StatsReader(Arc<Runtime>);
 
 impl StatsReader {
-    pub(crate) fn read(&self) -> Readout { self.0.read_stats() }
+    pub(crate) fn read(&self) -> Readout { self.0.read_stats().0 }
 
-    /// Nothing to end at a system sleep: every read stands for itself.
+    /// Nothing to end at a system sleep: `Runtime::sleep_complete` does it.
     pub(crate) fn suspend(&self, _suspended: bool) {}
 
     pub(crate) fn frequency(&self) -> Option<(Option<u64>, u64)> {
-        let view = self.0.read_stats();
+        let (view, max_hz) = self.0.read_stats();
         let current = (view.pstate_status == telemetry::VALID
             && (view.achieved_frequency_hz != 0 || view.pstate == 0))
             .then_some(view.achieved_frequency_hz);
-        (view.max_frequency_hz != 0).then_some((current, view.max_frequency_hz))
+        (max_hz != 0).then_some((current, max_hz))
     }
 }
 
@@ -3169,7 +3211,8 @@ impl Backend {
             idle_off_allowed,
             auto_pm,
             gpu_busy_held: false,
-            idle_since: Instant::<Monotonic>::now(),
+            last_work: None,
+            tick: g14_v27_2_abi::TickWatch::default(),
             clpc,
             perf_ceiling,
             firmware_error: None,

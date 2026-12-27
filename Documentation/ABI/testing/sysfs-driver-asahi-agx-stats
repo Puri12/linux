@@ -278,36 +278,58 @@ Description:
 		  admission, and values read `stale` while suspended).
 
 		M1 and M2 GPUs (G13 and G14) on firmware 27.2 use the qualified
-		schema above, not the legacy keys. The driver keeps no
-		statistics ring there; a read takes the words the firmware's
-		power controller left in memory at its last tick:
+		schema above, not the legacy keys. The driver does not decode
+		the statistics ring there; a read takes the words the
+		firmware's power controller left in memory at its last tick.
+
+		Each read is one short period of the controller, about 8 ms on
+		an M1 Max, not an average since the last read. A monitor that
+		reads once a second sees less than 1 percent of the time and
+		should average several reads.
 
 		- `utilisation_source` is `firmware-power-controller`.
-		- `util_device_percent` is the share of the controller's last
-		  period in which the GPU was busy, at the frequency it ran
-		  at: a GPU that draws a desktop in its lowest state can read
-		  80. Scale it by `achieved_frequency_hz` for a share of what
-		  the GPU can do. The controller stops with the GPU, so the
-		  driver reports 0 while the GPU is off (state 0) and once no
-		  command has been in flight for 100 ms. There is no split by
-		  engine:
+		- `util_device_percent` is the share of that period in which
+		  the GPU was busy, at the frequency it ran at: a GPU that
+		  draws a desktop in its lowest state can read 80. The
+		  controller sets the state at the end of the tick, so right
+		  after a change `pstate` is not yet the state of the period.
+		  The controller stops with the GPU: the driver reports 0 while
+		  the GPU is off (state 0) and once no command has been in
+		  flight for 100 ms. There is no split by engine:
 		  `util_tiler_percent` and `util_renderer_percent` read
 		  unsupported.
 		- `pstate` is the operating point the firmware last set, and
-		  `achieved_frequency_hz` its frequency in the device tree's
-		  table. Both can be left over from the last tick on an idle
-		  GPU.
-		- The status words read stale when a read met a tick in
-		  progress, and unavailable around a system sleep, after a GPU
-		  failure, or for a word out of range.
+		  `achieved_frequency_hz` its nominal frequency in the device
+		  tree's table, not a measured clock. Both can be left over
+		  from the last tick on an idle GPU.
 		- `requested_frequency_hz` is the operating point the firmware
 		  asked for after its limits. Between two states it is their
-		  average by the share of time the firmware gives each.
-		- `power_mw` is the firmware's own figure for the GPU power of
-		  its last period, not checked against a meter. It reads 0
-		  whenever `util_device_percent` is 0 for a GPU at rest.
-		- `busy_ns` and `temperature_raw` are unsupported. `utilisation_samples`
-		  and `utilisation_host_ns` read 0.
+		  average by the share of time the firmware is to give each.
+		- `power_mw` is the firmware's own estimate of the GPU power in
+		  that period. It is good for comparing loads, not as a
+		  measurement: on an M1 Max the power of the whole system rose
+		  by more than this value under load. It reads 0 where
+		  `util_device_percent` does for a GPU without work.
+		- These values read stale when the read met a tick in progress,
+		  when the GPU has work again after a pause (or a system sleep)
+		  and no tick has run since, and when a read finds the tick that
+		  an earlier one, 100 ms or more ago, already found while the
+		  GPU has work. The age of a tick is not known at its first
+		  read. The values are unavailable or unsupported around a
+		  system sleep and after a GPU failure. A word out of range
+		  affects its own value only.
+		- `utilisation_samples` is the number of periods the controller
+		  has measured since the firmware started; a value here is one
+		  of them, never a mean. It stands still while the controller
+		  is stopped. The difference between two reads tells how many
+		  periods passed unseen. It wraps at 2^31 and can start again
+		  when the firmware does.
+		- `utilisation_host_ns` is when (CLOCK_MONOTONIC) a reader first
+		  found the last of those periods. The period ended at that
+		  time or before; the firmware does not say when. Both are 0
+		  before the first read that found one, and are shown for stale
+		  values too.
+		- `busy_ns` and `temperature_raw` are unsupported.
 
 What:		/sys/class/drm/card*/device/gpu_busy_percent
 Date:		December 2026

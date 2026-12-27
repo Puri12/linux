@@ -815,6 +815,7 @@ mod gpu {{
         }}
         pub fn drain(&self) -> Result {{ Ok(()) }}
         pub fn top_pstate(&self) -> u32 {{ 8 }}
+        pub fn tick_sequence(&self) -> Result<u32> {{ Ok(10) }}
         pub fn set_perf_ceiling(&self, state: u32) -> Result {{
             self.ceiling.store(state, Ordering::SeqCst);
             self.ceiling_writes.fetch_add(1, Ordering::SeqCst);
@@ -1149,6 +1150,9 @@ impl DelayedWork {{
 
 mod g14_v27_2_abi {{
 {clpc_ceiling_fn}
+    pub const USAGE_IDLE_NS: i64 = 100_000_000;
+    {extract_item(abi, 'pub(crate) struct TickWatch', attributes=True)}
+    {extract_item(abi, 'impl TickWatch')}
     {extract_item(abi, 'pub(crate) enum PoolAdmission', attributes=True)}
     {extract_item(abi, 'pub(crate) const fn pool_admission(')}
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1199,6 +1203,7 @@ struct Inflight {{
     ordinal: u64,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
+    stopped: bool,
     _bind: mmu::VmBind,
 }}
 
@@ -1221,6 +1226,7 @@ struct RenderFlight {{
     fragment: FragmentFlight,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
+    ended: [bool; 2],
 }}
 
 
@@ -1291,7 +1297,8 @@ struct State {{
     hardware_unreachable: bool,
     idle_off_allowed: bool,
     gpu_busy_held: bool,
-    idle_since: Instant<Monotonic>,
+    last_work: Option<Instant<Monotonic>>,
+    tick: g14_v27_2_abi::TickWatch,
     clpc: Option<ClpcCap>,
     perf_ceiling: u32,
 }}
@@ -1373,7 +1380,8 @@ impl Runtime {{
                 hardware_unreachable: false,
                 idle_off_allowed: false,
                 gpu_busy_held: false,
-                idle_since: Instant::<Monotonic>::now(),
+                last_work: None,
+                tick: Default::default(),
                 clpc: None,
                 perf_ceiling: 8,
             }})),

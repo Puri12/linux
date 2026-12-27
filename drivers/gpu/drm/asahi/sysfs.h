@@ -30,6 +30,7 @@ struct asahi_qualified_stats {
 	u64 requested_frequency_hz;
 	u32 power_mw;
 	u32 power_status;
+	u32 requested_status;
 	u64 max_frequency_hz;
 };
 

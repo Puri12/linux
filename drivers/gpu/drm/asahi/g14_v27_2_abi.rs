@@ -2007,7 +2007,10 @@ pub(crate) const POWER_LIMIT_LOSS: usize = 0x558;
 pub(crate) const POWER_AVERAGE_MW: usize = 0x5e4;
 
 /// How long the GPU must have had no work before its busy share is zero by itself. The power
-/// tick stops with the GPU, so the last period's words would otherwise stay for good.
+/// tick stops with the GPU, so the last period's words would otherwise stay for good. A
+/// display policy, not a hardware value: longer than the gaps between the frames of anything
+/// that draws at 10 Hz or more, whose share must not drop to zero in between, and short enough
+/// for a monitor that reads once a second.
 pub(crate) const USAGE_IDLE_NS: i64 = 100_000_000;
 
 /// What `agx_stats` shows of the last power tick, each `None` when its word is out of range.
@@ -2024,21 +2027,53 @@ pub(crate) struct Usage {
 }
 
 impl Usage {
-    /// From the words of the last tick. `idle_ns` is the time since the last command retired,
-    /// `None` while the firmware has work. A GPU that is off, or without work for
-    /// [`USAGE_IDLE_NS`], is neither busy nor drawing: its words are left over.
-    pub(crate) fn new(
-        [busy_pct, state, target, power_mw]: [u32; 4],
-        top: u32,
-        idle_ns: Option<i64>,
-    ) -> Self {
-        let idle = state == 0 || idle_ns.is_some_and(|ns| ns >= USAGE_IDLE_NS);
+    /// From the words of the last tick. A GPU that is off or `idle` (without work for
+    /// [`USAGE_IDLE_NS`]) is neither busy nor drawing: its words are left over.
+    pub(crate) fn new([busy_pct, state, target, power_mw]: [u32; 4], top: u32, idle: bool) -> Self {
+        let idle = idle || state == 0;
         Self {
             busy: if idle { Some(0) } else { (busy_pct <= 100).then_some(busy_pct) },
             state: (state <= top).then_some(state),
             target: (target <= top.saturating_mul(100)).then_some(target),
             power_mw: if idle { 0 } else { power_mw },
         }
+    }
+}
+
+/// Tells whether the power tick's words are of now, from its sequence count: a consistent copy
+/// says nothing about its age.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TickWatch {
+    /// The count when work began after a pause: that tick was before the work.
+    restart: Option<u32>,
+    /// The last count read, and when it was first read.
+    seen: (u32, i64),
+}
+
+impl TickWatch {
+    /// Work begins after a pause, with the tick at `sequence`.
+    pub(crate) fn restart(&mut self, sequence: u32) {
+        self.restart = Some(sequence);
+    }
+
+    /// Whether the tick at `sequence`, read at `now` (ns), ran since the work began and is not
+    /// one that a reader already saw [`USAGE_IDLE_NS`] ago.
+    pub(crate) fn fresh(&mut self, sequence: u32, now: i64) -> bool {
+        if self.seen.0 != sequence {
+            self.seen = (sequence, now);
+        }
+        if self.restart == Some(sequence) {
+            return false;
+        }
+        self.restart = None;
+        now - self.seen.1 < USAGE_IDLE_NS
+    }
+
+    /// How many ticks the firmware has run, and when (ns) a reader first found the last one of
+    /// them; zeros before the first tick. A tick counts twice in the sequence: the firmware
+    /// makes it odd at its start and even at its end.
+    pub(crate) fn last(&self) -> (u64, u64) {
+        (u64::from(self.seen.0 / 2), self.seen.1.max(0) as u64)
     }
 }
 
@@ -3716,28 +3751,62 @@ mod tests {
 
     #[test]
     fn usage_is_zero_once_the_gpu_is_off_or_idle() {
-        let usage = |busy, state, idle_ns| Usage::new([busy, state, 100, 900], 6, idle_ns);
-        // Work in flight, or only just retired: the last tick's words.
-        for idle_ns in [None, Some(USAGE_IDLE_NS - 1)] {
-            let u = usage(74, 1, idle_ns);
-            assert_eq!((u.busy, u.state, u.power_mw), (Some(74), Some(1), 900));
-        }
+        let usage = |busy, state, idle| Usage::new([busy, state, 100, 900], 6, idle);
+        let u = usage(74, 1, false);
+        assert_eq!((u.busy, u.state, u.power_mw), (Some(74), Some(1), 900));
         // Idle: the words are left over from the last tick.
-        let u = usage(74, 1, Some(USAGE_IDLE_NS));
+        let u = usage(74, 1, true);
         assert_eq!((u.busy, u.state, u.power_mw), (Some(0), Some(1), 0));
-        // Off, however short: as well.
-        for idle_ns in [None, Some(0), Some(i64::MAX)] {
-            let u = usage(65, 0, idle_ns);
+        // Off: as well, with work in flight or not.
+        for idle in [false, true] {
+            let u = usage(65, 0, idle);
             assert_eq!((u.busy, u.state, u.power_mw), (Some(0), Some(0), 0));
         }
     }
 
     #[test]
     fn usage_drops_words_out_of_range() {
-        assert_eq!(Usage::new([100, 6, 600, 1], 6, None),
+        assert_eq!(Usage::new([100, 6, 600, 1], 6, false),
                    Usage { busy: Some(100), state: Some(6), target: Some(600), power_mw: 1 });
-        assert_eq!(Usage::new([101, 7, 601, 1], 6, None),
+        assert_eq!(Usage::new([101, 7, 601, 1], 6, false),
                    Usage { busy: None, state: None, target: None, power_mw: 1 });
+    }
+
+    #[test]
+    fn a_tick_counts_only_while_it_is_of_the_work_in_flight() {
+        let mut watch = TickWatch::default();
+        assert!(watch.fresh(8, 0));
+        // Read again soon: still the last tick. Much later: the tick has stopped.
+        assert!(watch.fresh(8, USAGE_IDLE_NS - 1));
+        assert!(!watch.fresh(8, USAGE_IDLE_NS));
+        assert!(watch.fresh(10, USAGE_IDLE_NS));
+        // Work after a pause: the tick from before it never counts, the next one does.
+        watch.restart(10);
+        for now in [USAGE_IDLE_NS, 10 * USAGE_IDLE_NS] {
+            assert!(!watch.fresh(10, now));
+        }
+        assert!(watch.fresh(12, 10 * USAGE_IDLE_NS));
+        // The count may wrap back to the value the work began at.
+        assert!(watch.fresh(10, 20 * USAGE_IDLE_NS));
+    }
+
+    #[test]
+    fn the_last_tick_keeps_the_time_it_was_first_read() {
+        let mut watch = TickWatch::default();
+        assert_eq!(watch.last(), (0, 0));
+        // No tick has run yet.
+        watch.fresh(0, 50);
+        assert_eq!(watch.last(), (0, 0));
+        watch.fresh(8, 100);
+        assert_eq!(watch.last(), (4, 100));
+        watch.fresh(8, 100 + 2 * USAGE_IDLE_NS);
+        assert_eq!(watch.last(), (4, 100));
+        // A pause does not forget it.
+        watch.restart(8);
+        assert!(!watch.fresh(8, 100 + 3 * USAGE_IDLE_NS));
+        assert_eq!(watch.last(), (4, 100));
+        watch.fresh(14, 500);
+        assert_eq!(watch.last(), (7, 500));
     }
 
     #[test]

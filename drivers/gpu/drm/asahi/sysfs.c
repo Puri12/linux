@@ -125,11 +125,12 @@ static ssize_t agx_qualified_stats_show(struct asahi_stats_attribute *stats, cha
 		n += sysfs_emit_at(buf, n, "pstate %s\n",
 				   asahi_stats_quality(snap.pstate_status));
 	/* The host requests no frequency; one firmware reports its own target. */
-	if (snap.requested_frequency_hz)
+	if (snap.requested_status == 1)
 		n += sysfs_emit_at(buf, n, "requested_frequency_hz %llu\n",
 				   (unsigned long long)snap.requested_frequency_hz);
 	else
-		n += sysfs_emit_at(buf, n, "requested_frequency_hz unsupported\n");
+		n += sysfs_emit_at(buf, n, "requested_frequency_hz %s\n",
+				   snap.requested_status == 2 ? "stale" : "unsupported");
 	/*
 	 * Firmwares with a pstate protocol (V26A428, T6041 25G83) report
 	 * the state the GPU runs at: its frequency is the achieved one. State 0
@@ -348,7 +349,7 @@ int asahi_sysfs_register(struct device *dev, const void *snapshot,
 
 	BUILD_BUG_ON(offsetof(struct asahi_qualified_stats, util_host_ns) != 24);
 	BUILD_BUG_ON(offsetof(struct asahi_qualified_stats, busy_ns) != 56);
-	BUILD_BUG_ON(sizeof(struct asahi_qualified_stats) != 104);
+	BUILD_BUG_ON(sizeof(struct asahi_qualified_stats) != 112);
 	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, refused) != 24);
 	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, client_limit) != 40);
 	BUILD_BUG_ON(offsetof(struct asahi_gpu_memory, user_kept) != 48);
