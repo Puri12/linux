@@ -19344,6 +19344,12 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6000 = {
 	.s2r_layout = &dcp_s2r_t6000,
 	.map_reg_dart = true,
 	.s2r_disp_dart_with_dcp = true,
+	/*
+	 * Active replay (state 4) requires clearing panel refresh compensation
+	 * (property 114) before display power-on when no panel calibration
+	 * tables are loaded; see dcp_v27_idle_cache_disable_prc().
+	 */
+	.v27_idle_cache = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6030 = {
