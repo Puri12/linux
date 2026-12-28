@@ -895,6 +895,10 @@ static bool t6041_ext_idle;
 module_param(t6041_ext_idle, bool, 0444);
 MODULE_PARM_DESC(t6041_ext_idle, "Power off idle T6041 firmware-27 external displays");
 
+static bool j316c_underlay = true;
+module_param(j316c_underlay, bool, 0444);
+MODULE_PARM_DESC(j316c_underlay, "J316c on firmware 27: offer a plane for video below the desktop (default: on)");
+
 #define DCP_EXT_IDLE_OFF_DELAY_MS	5000U
 static struct platform_driver apple_platform_driver;
 static bool dcp_s2r_ext_capable(struct apple_dcp *dcp);
@@ -11893,6 +11897,14 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 			set_bit(surf, dcp->iomfb_surfaces);
 		surf++;
 	}
+	/*
+	 * The J316c's device tree comes from its boot loader and lists surfaces 0
+	 * and 1. Firmware 27 has the underlay below them as on the J616c; the
+	 * camera indicator is surface 3.
+	 */
+	if (j316c_underlay && fw_compat == DCP_FIRMWARE_V_27_0 && !dcp->dcpext &&
+	    of_machine_is_compatible("apple,j316c"))
+		set_bit(APPLE_UNDERLAY_SURF, dcp->iomfb_surfaces);
 	if (dcp_is_ext26(dcp)) {
 		bitmap_zero(dcp->iomfb_surfaces, DCP_MAX_PLANES);
 		set_bit(0, dcp->iomfb_surfaces);
