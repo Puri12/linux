@@ -1321,6 +1321,10 @@ static void ave_mctf_t6031_26b123_stream0(struct kunit *test)
 	KUNIT_EXPECT_NE(test, l->stream, 15U);
 	KUNIT_EXPECT_FALSE(test, l->qualified);
 	KUNIT_EXPECT_NULL(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T6031_26B123));
+	/* The M1 Max has stream 0 only as well, and stays off by default. */
+	KUNIT_ASSERT_NOT_NULL(test, ave_mctf_layout_for_crc(AVE_FW_TEXT_CRC_T6001_26B123));
+	KUNIT_EXPECT_EQ(test, ave_mctf_layout_for_crc(AVE_FW_TEXT_CRC_T6001_26B123)->stream, 0U);
+	KUNIT_EXPECT_NULL(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T6001_26B123));
 	KUNIT_ASSERT_LE(test, l->n_surfaces, (unsigned int)AVE_MCTF_BUFS);
 
 	/* Every declared Start and Process offset fits inside its carrier. */

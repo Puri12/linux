@@ -355,6 +355,12 @@ static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	 * hardware capture passes on J516c.
 	 */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6031_26B123, 0, false),
+	/*
+	 * M1 Max (T6001), macOS 27.2 (26B123): encoder firmware 9013.55.1. Its
+	 * encoders have DART stream 0 only, as the M3 family. Not yet tested on
+	 * hardware.
+	 */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6001_26B123, 0, false),
 	/* M4 Max (T6041), macOS 27.2 (26B123/26B131): captured at 1080p, stream 12 */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6041_26B123, 12, true),
 	/*
@@ -380,6 +386,10 @@ static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8152_26B7124, 12, false),
 };
 
+static bool mctf_untested;
+module_param(mctf_untested, bool, 0444);
+MODULE_PARM_DESC(mctf_untested, "Offer the MCTF filter on firmware builds it was not tested on (default: off)");
+
 const struct ave_mctf_layout *ave_mctf_layout_for_crc(u32 text_crc)
 {
 	for (unsigned int i = 0; i < ARRAY_SIZE(ave_mctf_layouts); i++)
@@ -392,7 +402,7 @@ const struct ave_mctf_layout *ave_mctf_qualified(u32 text_crc)
 {
 	const struct ave_mctf_layout *l = ave_mctf_layout_for_crc(text_crc);
 
-	return l && l->qualified ? l : NULL;
+	return l && (l->qualified || mctf_untested) ? l : NULL;
 }
 
 static int ave_mctf_words(u8 *cmd, size_t len, const struct ave_mctf_word *w,
