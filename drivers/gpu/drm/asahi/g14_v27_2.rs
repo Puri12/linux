@@ -679,9 +679,16 @@ pub(crate) fn family_layout(cfg: &hw::HwConfig) -> Result<&'static g14_v27_2_abi
 /// Verified on M1 Pro (G13S), which preserves all concurrent compute writes
 /// across forced fragment timeouts. G14 (M2) drops pre-reset compute writes on
 /// full fragment recovery; G13G (M1), G13C (M1 Max) and G13D (M1 Ultra) are not
-/// yet measured and stay on the serialized queue path.
-pub(crate) const fn allow_render_compute_overlap(cfg: &hw::HwConfig) -> bool {
-    matches!((cfg.gpu_gen, cfg.gpu_variant), (hw::GpuGen::G13, hw::GpuVariant::S))
+/// yet measured and stay on the serialized queue path. The M1 Max can opt in with
+/// `g13c_render_compute_overlap` for that measurement.
+pub(crate) fn allow_render_compute_overlap(cfg: &hw::HwConfig) -> bool {
+    match (cfg.gpu_gen, cfg.gpu_variant) {
+        (hw::GpuGen::G13, hw::GpuVariant::S) => true,
+        (hw::GpuGen::G13, hw::GpuVariant::C) => {
+            crate::module_parameters::g13c_render_compute_overlap.value() != 0
+        }
+        _ => false,
+    }
 }
 
 /// Starts the firmware and retires the boot job.

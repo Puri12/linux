@@ -294,6 +294,10 @@ module! {
             default: -1,
             description: "M1/M2 (G13/G14) binding (-1=auto: enabled, 0=disabled, 1=enabled)",
         },
+        g13c_render_compute_overlap: u32 {
+            default: 0,
+            description: "M1 Max (G13C) on firmware 27.2: let a render run beside another VM's compute (0 = off, 1 = on); not yet tested across a GPU recovery",
+        },
         g15_plus_support: i32 {
             default: -1,
             description: "M3+ binding (-1=auto: yield to compatible DRM_AURORA, 0=off, 1=on)",
